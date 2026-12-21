@@ -232,3 +232,11 @@ emulation, not a recording of a real machine.
 * SID sound for a SID-modified VIC-20, as a separate `.prg` (`sound.s` is the swap point), with the same WAV
   audition from VICE first.
 * Hand-tuned layouts and more art polish; blood decals are skipped where a wall piece occupies the character.
+
+## License
+
+Copyright (C) 2026 Tero Maaranen
+
+GNU General Public License, version 3 or later (see `LICENSE`). You may use, change and build upon the code,
+graphics, maze layouts and sounds, but if you distribute a changed version you must offer its source to others
+under the same license. The program comes with no warranty.

@@ -1,0 +1,12 @@
+# HELLSHAFT static 8x8 characters ('#' set, '.' clear), appended after the wall and floor characters.
+# tools/mkdata.py turns them into build/charset.inc and CH_<NAME> equates.
+
+char LIFE
+..####..
+.######.
+.##..##.
+.######.
+..####..
+.######.
+#.####.#
+..#..#..

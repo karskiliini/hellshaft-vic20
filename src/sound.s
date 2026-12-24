@@ -1,11 +1,13 @@
 ; ---------------------------------------------------------------------------
-; sound.s - the ONLY file that touches the VIC sound registers $900A-$900E.
+; sound.s - the ONLY file that touches the VIC sound registers $900A-$900E. (sid.s does the same for a SID.)
 ; Interface -
 ;   snd_init          silence everything, set the volume
 ;   snd_play          A = effect number (SND_xxx in defs.s)
 ;   snd_tick          call once per logic tick
 ;   snd_pace          variable - creatures left; > 0 runs the ambient pulse, faster as it falls
-; A SID driver can replace this file as long as it keeps the same entry points.
+;   snd_select        A = sound chip (snd_mode) - silences both chips and switches
+; With snd_mode <> 0 the effects go to the SID driver in sid.s and the VIC voices stay silent.
+; snd_play clobbers A, X, Y and gp.
 ;
 ; Effects are table driven. An effect has two script slots (second may be empty). A script is -
 ;   voice (0 bass $900A, 1 mid $900B, 2 high $900C, 3 noise $900D), then events of 3 bytes -
@@ -32,8 +34,34 @@ si_loop:
         sta VIC_VOL
         rts
 
+; snd_select - A = 0 VIC-I, 1 SID at $9800, 2 SID at $9C00
+snd_select:
+        pha
+        lda snd_mode
+        beq sl_vic
+        lda #0
+        jsr sid_reset           ; the old SID goes silent, volume 0
+sl_vic:
+        jsr snd_init
+        pla
+        sta snd_mode
+        beq sl_ret
+        tax
+        lda sid_page-1,x
+        sta sidp+1
+        lda #0
+        sta sidp
+        lda #$0f
+        jmp sid_reset
+sl_ret:
+        rts
+
 ; snd_play - A = effect number
 snd_play:
+        ldx snd_mode
+        beq sp_vic
+        jmp sid_play
+sp_vic:
         asl
         asl                     ; 4 bytes per effect - two script pointers
         tax
@@ -102,6 +130,10 @@ st_p_ok:
         adc #6                  ; 8 ticks with one creature .. 42 with many
         sta snd_ptimer
 st_nopulse:
+        lda snd_mode
+        beq st_vic
+        jmp sid_tick
+st_vic:
         ; run the four voices
         ldx #3
 st_voice:

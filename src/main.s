@@ -25,7 +25,9 @@ basic_end:
         .dsb $1300-*,0
 #include "vars.s"
         .dsb $1500-*,0          ; (build error if the variables outgrow their area)
-        .dsb $1c00-*,0          ; background map and BASIC leftovers - zero padding
+        .dsb $1700-*,0          ; background map ($1500-$16b7) - zero padding
+#include "sid.s"                ; the SID driver uses the free RAM below the character set
+        .dsb $1c00-*,0          ; (build error if the SID driver outgrows its area)
 #include "charset.s"
         * = $2000
         jmp start
@@ -256,8 +258,10 @@ te_e:
         bpl te_e
         lda #1
         sta freeze
+        sta title_dir           ; a direction still held from the game must be released first
         jsr forget_slots
         jsr clear_screen
+        jsr show_sound
         ; the emblem - six by four custom characters
         lda #0
         sta zp_t2               ; emblem row
@@ -353,7 +357,54 @@ t_join2:.byte 0,16,1,"FIRE JOINS ANY TIME.",0
 t_fire: .byte 4,18,7,"FIRE TO START",0
 t_hi:   .byte 4,20,1,"HI-SCORE",0
 
+; the sound chip menu (row 22). SID is never detected - a SwinSID cannot be read back - so the player chooses.
+t_snd_lo: .byte <t_snd0,<t_snd1,<t_snd2
+t_snd_hi: .byte >t_snd0,>t_snd1,>t_snd2
+t_snd0: .byte 1,22,3,"< > SOUND: VIC      ",0
+t_snd1: .byte 1,22,5,"< > SOUND: SID $9800",0
+t_snd2: .byte 1,22,5,"< > SOUND: SID $9C00",0
+
+show_sound:
+        ldy snd_mode
+        ldx t_snd_lo,y
+        lda t_snd_hi,y
+        tay
+        jmp print_msg
+
+; title_sound - left / right (either player) steps through the sound chips and plays a sample on the new one
+title_sound:
+        lda in_p
+        ora in_p+1
+        and #IN_LEFT+IN_RIGHT
+        tax
+        lda title_dir
+        stx title_dir
+        bne tso_ret              ; wait for the release
+        txa
+        beq tso_ret
+        ldy snd_mode
+        and #IN_RIGHT
+        beq tso_left
+        iny
+        cpy #3
+        bcc tso_set
+        ldy #0
+        beq tso_set
+tso_left:
+        dey
+        bpl tso_set
+        ldy #2
+tso_set:
+        tya
+        jsr snd_select
+        jsr show_sound
+        lda #SND_CLEAR
+        jmp snd_play
+tso_ret:
+        rts
+
 title_tick:
+        jsr title_sound
         ; the flames lick - the colour of the emblem's bottom row flickers
         lda frame
         lsr

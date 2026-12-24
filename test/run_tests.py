@@ -201,10 +201,10 @@ def parse_mazes():
 class Sim:
     SNAP_END = 0x16ff                 # zero page, variables, screen RAM and the background map in one read
 
-    def __init__(self, model="vic20pal", seconds=420):
+    def __init__(self, model="vic20pal", seconds=420, extra=()):
         self.lab = load_labels(LBL)
         self.model = model
-        self.vm = Xvic(PRG, seconds=seconds, model=model, extra=["-jamaction", "2"], log=LOG)   # JAM -> the monitor stops
+        self.vm = Xvic(PRG, seconds=seconds, model=model, extra=["-jamaction", "2"] + list(extra), log=LOG)   # JAM -> the monitor stops
         self.ml_go = self.lab["ml_go"]
         self.ticks = 0
         self.sp_seen = set()
@@ -647,8 +647,8 @@ def read_png(path):
 # =====================================================================================================================
 # tests
 # =====================================================================================================================
-def new_sim(model="vic20pal", seconds=420):
-    return Sim(model=model, seconds=seconds)
+def new_sim(model="vic20pal", seconds=420, extra=()):
+    return Sim(model=model, seconds=seconds, extra=extra)
 
 
 def screen_text(scr, row):
@@ -1759,6 +1759,193 @@ def test_soak_ntsc(t):
 
 
 # ---- static ---------------------------------------------------------------------------------------------------------
+# ---------------------------------------------------------------------------------------------------------------------
+# SID sound (src/sid.s)
+# ---------------------------------------------------------------------------------------------------------------------
+# (the option -sidcart of xvic 3.10 leaves the resource SidCart at 0, so a config file switches the cartridge on)
+SID_ARGS = {1: ["-addconfig", os.path.join(ROOT, "test", "sid9800.cfg")], 2: ["-addconfig", os.path.join(ROOT, "test", "sid9c00.cfg")]}
+SID_BASE = {1: 0x9800, 2: 0x9c00}
+
+
+class WriteTrap:
+    """a store checkpoint that does not stop the machine; VICE counts the hits"""
+
+    def __init__(self, vm, a0, a1):
+        self.vm = vm
+        t, e, b = vm.call(0x12, struct.pack("<HHBBBBB", a0, a1, 0, 1, 2, 0, 0))
+        if e:
+            raise Fail("cannot set a store checkpoint (error %d)" % e)
+        self.num = struct.unpack("<I", b[:4])[0]
+
+    def hits(self):
+        t, e, b = self.vm.call(0x11, struct.pack("<I", self.num))
+        return struct.unpack("<I", b[13:17])[0]
+
+
+def sid_scripts(sim, effect):
+    """the scripts of an effect, decoded from memory: [(voice, ad, sr, pw, [(ticks, ctrl, freq, delta)...])...]"""
+    a = sim.lab["sid_eff"] + 4 * effect
+    tab = sim.raw(a, a + 3)
+    out = []
+    for i in (0, 2):
+        a = tab[i] | tab[i + 1] << 8
+        if a < 256:
+            continue
+        d = sim.raw(a, a + 80)
+        ev, k = [], 4
+        while d[k]:
+            ev.append((d[k], d[k + 1], d[k + 2] | d[k + 3] << 8, d[k + 4] | d[k + 5] << 8))
+            k += 6
+        out.append((d[0], d[1], d[2], d[3], ev))
+    return out
+
+
+def sid_expected(script):
+    """(control, frequency) the voice must show after each tick; the first tick has the gate off"""
+    out = [(0, None)]
+    for ticks, ctrl, f, d in script[4]:
+        out += [(ctrl, (f + i * d) & 0xffff) for i in range(ticks)]
+    return out + [(script[4][-1][1] & 0xfe, None)]
+
+
+def press(sim, player, key, ticks=2):
+    sim.inp(player, key)
+    sim.tickn(ticks)
+    sim.inp(player, 0)
+    sim.tickn(2)
+
+
+def pick_sound(sim, mode):
+    """choose the sound chip on the title screen with the joystick, one press to the right per step"""
+    sim.joy(0)
+    sim.tickn(2)
+    for _ in range(mode):
+        press(sim, 0, IN_RIGHT)
+    if sim.b("snd_mode") != mode:
+        raise Fail("snd_mode %d after %d presses" % (sim.b("snd_mode"), mode))
+
+
+def test_sid_menu(t):
+    sim = new_sim(extra=SID_ARGS[1])
+    try:
+        sid = WriteTrap(sim.vm, 0x9800, 0x9fff)
+        vic = WriteTrap(sim.vm, 0x900a, 0x900d)
+        t.check(sim.b("snd_mode") == 0, "snd_mode %d at start, wanted 0 (VIC)" % sim.b("snd_mode"))
+        t.check("SOUND: VIC" in screen_text(sim.screen(), 22), "menu row %r" % screen_text(sim.screen(), 22))
+        for e in range(9):
+            sim.call("snd_play", a=e)
+            sim.tickn(6)
+        t.check(sid.hits() == 0, "VIC mode wrote %d times to $9800-$9FFF" % sid.hits())
+        t.check(vic.hits() > 0, "the store trap saw no VIC sound writes - the trap does not work")
+        want = ["SOUND: VIC ", "SOUND: SID $9800", "SOUND: SID $9C00"]
+        for player in (0, 1):                       # joystick, then player 2
+            mode = 0
+            sim.tickn(2)
+            for key in (IN_RIGHT, IN_RIGHT, IN_RIGHT, IN_LEFT, IN_LEFT, IN_LEFT):
+                mode = (mode + (1 if key == IN_RIGHT else 2)) % 3
+                press(sim, player, key, 12)         # held for 12 ticks: still only one step
+                t.check(sim.b("snd_mode") == mode, "snd_mode %d after key $%02x of player %d, wanted %d" % (sim.b("snd_mode"), key, player + 1, mode))
+                row = screen_text(sim.screen(), 22)
+                t.check(want[mode] in row, "menu row %r for mode %d" % (row, mode))
+        t.check(sid.hits() > 0, "the trap saw no SID writes in SID mode")
+        # the choice survives a game; a direction held on the way back to the title does not change it
+        pick_sound(sim, 1)
+        sim.start_game()
+        t.check(sim.b("snd_mode") == 1, "snd_mode %d in the game, wanted 1" % sim.b("snd_mode"))
+        sim.joy(IN_LEFT)
+        sim.tick()
+        sim.call("title_enter")
+        sim.tickn(5)
+        t.check(sim.b("game_state") == 0 and sim.b("snd_mode") == 1, "a held direction changed the sound on the title")
+        t.check(want[1] in screen_text(sim.screen(), 22), "menu row after a game %r" % screen_text(sim.screen(), 22))
+        t.note("default VIC with no write to $9800-$9FFF; both players step VIC / $9800 / $9C00; the choice survives a game")
+    finally:
+        sim.close()
+
+
+def test_sid_registers(t):
+    for mode in (1, 2):
+        sim = new_sim(extra=SID_ARGS[mode])
+        try:
+            base, other = SID_BASE[mode], SID_BASE[3 - mode]
+            pick_sound(sim, mode)
+            sim.tickn(60)
+            trap = WriteTrap(sim.vm, other, other + 0x3ff)
+
+            def regs():
+                return sim.raw(base, base + 0x18)
+            r = regs()
+            t.check(r[0x18] == 0x0f and r[0x17] == 0, "volume/filter $%02x $%02x" % (r[0x18], r[0x17]))
+            n = 0
+            for e in range(9):
+                exp = {s[0]: (s, sid_expected(s)) for s in sid_scripts(sim, e)}
+                sim.call("snd_play", a=e)
+                for k in range(max(len(x) for s, x in exp.values())):
+                    sim.tick()
+                    r = regs()
+                    vic = sim.raw(0x900a, 0x900d)
+                    t.check(not any(v & 0x80 for v in vic), "effect %d: a VIC voice is on in SID mode %s" % (e, vic.hex()))
+                    for v, (s, x) in exp.items():
+                        if k >= len(x):
+                            continue
+                        o = v * 7
+                        ctrl, f = x[k]
+                        what = "$%04x effect %d voice %d tick %d" % (base, e, v, k)
+                        t.check(r[o + 4] == ctrl, "%s: control $%02x, wanted $%02x" % (what, r[o + 4], ctrl))
+                        if f is not None:
+                            got = r[o] | r[o + 1] << 8
+                            t.check(got == f, "%s: frequency $%04x, wanted $%04x" % (what, got, f))
+                            t.check((r[o + 3], r[o + 5], r[o + 6]) == (s[3], s[1], s[2]), "%s: pulse width / envelope %s" % (what, r[o:o + 7].hex()))
+                            n += 1
+                sim.tickn(3)
+            sim.call("snd_play", a=5)               # the heartbeat must not cut off a creature's shot, but plays when it is over
+            sim.tickn(3)
+            sim.call("snd_play", a=7)
+            sim.tick()
+            t.check(regs()[2 * 7 + 4] == 0x21, "the heartbeat cut off a creature's shot")
+            sim.tickn(12)
+            sim.call("snd_play", a=7)
+            sim.tickn(2)
+            t.check(regs()[2 * 7 + 4] == 0x41, "no heartbeat after the shot")
+            t.check(trap.hits() == 0, "%d writes to the other I/O block" % trap.hits())
+            press(sim, 0, IN_LEFT if mode == 1 else IN_RIGHT)       # back to VIC: the SID is silent
+            r = regs()
+            t.check(sim.b("snd_mode") == 0 and not any(r), "registers after leaving SID mode: %s" % r.hex())
+            t.note("$%04x: 9 effects, %d voice ticks of control, frequency, pulse width and envelope as the scripts say" % (base, n))
+        finally:
+            sim.close()
+
+
+def test_sid_play(t):
+    """the same random game with VIC and with SID sound: same game, no hang, and the cost in cycles"""
+    res = {}
+    for mode in (0, 1):
+        sim = new_sim(extra=SID_ARGS[1])
+        try:
+            pick_sound(sim, mode)
+            sim.start_game(p1=True, p2=True)
+            sim.w("tick_cyc", [0, 0])
+            sim.w("tick_late", 0)
+            rnd = random.Random(7)
+            seen = set()
+            for i in range(1500):
+                if i % 8 == 0:
+                    sim.joy(rnd.choice([1, 2, 4, 8]) | (IN_FIRE if rnd.random() < 0.5 else 0))
+                    sim.kb2(rnd.choice([1, 2, 4, 8]) | (IN_FIRE if rnd.random() < 0.5 else 0))
+                sim.tick()
+                if mode:
+                    r = sim.raw(0x9800, 0x9818)
+                    seen |= {v for v in range(3) if r[v * 7 + 4] & 1}
+            res[mode] = (sim.b("tick_cyc") + 256 * sim.b("tick_cyc", 1), sim.b("tick_late"), sim.score(0), sim.score(1), sim.b("level"))
+        finally:
+            sim.close()
+        if mode:
+            t.check(seen == {0, 1, 2}, "voices used in the game: %s" % seen)
+    t.check(res[0][2:] == res[1][2:], "the game went differently with SID sound: %s / %s" % (res[0], res[1]))
+    t.check(res[1][0] <= res[0][0] + 1000, "worst tick VIC %d, SID %d cycles" % (res[0][0], res[1][0]))
+    t.note("1500 ticks, worst tick / late ticks: VIC %d / %d, SID %d / %d" % (res[0][0], res[0][1], res[1][0], res[1][1]))
+
+
 def test_static(t):
     # ---- every layout: closed border, connected, no dead ends, corners and nest reachable
     for mz in MAZES:
@@ -1808,6 +1995,11 @@ def test_static(t):
             if fn != "sound.s" and re.search(r"\$900[a-e]\b", code):
                 badsnd.append("%s:%d" % (fn, ln))
     t.check(not bad03, "source touches $9000-$9003: %s" % bad03)
+    badsid = ["%s:%d" % (fn, ln) for fn in sorted(os.listdir(srcdir)) if fn != "sid.s"
+              for ln, line in enumerate(open(os.path.join(srcdir, fn)), 1) if re.search(r"\(sidp\)|\$9[89c-f][0-9a-f]{2}\b", re.sub(r'"[^"]*"', "", line).split(";")[0].lower())]
+    t.check(not badsid, "source outside sid.s touches the SID: %s" % badsid)
+    t.check(lab["sid_page"] >= 0x16b8 and lab["sid_end"] <= 0x1c00, "SID driver outside the free area $16B8-$1BFF")
+    t.check(0x1201 + len(prg) - 2 <= 0x6000, "the PRG needs more than the 16K expansion")
     t.check(not badsnd, "source outside sound.s touches $900A-$900E: %s" % badsnd)
     # ---- keyboard matrix: derive W A S D SPACE from the KERNAL scan routine and its decode table, compare with input.s
     for rom in ("kernal.901486-07.bin", "kernal.901486-06.bin"):
@@ -1955,6 +2147,9 @@ TESTS = [
     (12, "regressions: restart clears hooks and variables, 8 bit wraps, level clear with a dying trooper", test_regressions),
     (13, "determinism: the same seed plays the same game", test_deterministic),
     (14, "review fixes: speed ramp, score clamp, camper, spit shot reuse, decal slots, PB7", test_review_fixes),
+    (15, "SID menu: default VIC, no stray writes, choice by both players", test_sid_menu),
+    (16, "SID registers: every effect at $9800 and $9C00, tick by tick", test_sid_registers),
+    (17, "the same game with VIC and SID sound, frame time", test_sid_play),
 ]
 
 

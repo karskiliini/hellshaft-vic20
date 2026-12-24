@@ -27,6 +27,8 @@ pixel by pixel (1-2 pixels per frame), not a character at a time.
   pressed starts; the other one can join at any time during the game by pressing fire (the HUD shows `FIRE`
   in the free corner). A trooper who never joined and a trooper who lost all lives are out. When both are out:
   GAME OVER and back to the title screen (the hi-score is kept).
+* **Sound chip**: left / right on the title screen (either player) steps through VIC (the default), SID at $9800 and
+  SID at $9C00, and plays a sample. See "SID sound".
 * Creatures: purple skull crawler (wanderer, 100 points), green horned hunter (fast, heads for the nearer
   trooper, 200, from level 2), white bloated spitter (spits along corridors when a trooper is in line, 300,
   from level 3). Up to 5 are alive at once; they emerge one by one from the nest in the middle of the maze.
@@ -68,10 +70,11 @@ machine (checked in `xvic -memory all`), so `RUN` works there too. PAL first; NT
 | $1201 | BASIC stub |
 | $1300-$14FF | game variables (zero padded in the PRG) |
 | $1500-$16B7 | background character map 22 x 20 |
+| $1700-$19A1 | SID driver and its effect data (`src/sid.s`; free up to $1BFF) |
 | $1C00-$1FFF | custom character set, 128 characters (codes 128-255 show the ROM set, text is ROM code or $80) |
 | $2000 | `jmp start` (the BASIC stub says SYS8192) |
 | $2100-$2EFF | 14 shift lookup tables of 256 bytes (right and left shift for 1..7 pixels, page $20+n and $27+n) |
-| $2F00-$5C10 | code and data (PRG ends at about $5C11) |
+| $2F00-$5E9D | code and data (the 16K expansion ends at $5FFF) |
 
 Characters 0-63 are static (blank, wall pieces, blood decals, life icon, emblem), 64-119 are the dynamic
 characters of the software sprites (6 per figure, 2 per shot).
@@ -81,7 +84,7 @@ characters of the software sprites (6 per figure, 2 per shot).
 `main.s` (boot, main loop, title, game flow), `input.s`, `enemies.s`, `players.s`, `render.s`, `sound.s`,
 `levels.s` (walls, `cell_open`, background map, speed tables), `charset.s`, `defs.s`, `vars.s`.
 All sound register access ($900A-$900E) lives in `sound.s` behind `snd_init`, `snd_play` (A = effect),
-`snd_tick` (once per frame), so a SID driver can replace it.
+`snd_tick` (once per frame); `snd_select` switches the chip. All SID access lives in `sid.s`.
 
 ## Test hooks and state variables
 
@@ -173,6 +176,9 @@ so the PNG files are drawn from screen RAM, colour RAM and the VICE character RO
 | 12 | regressions | a restart from `start` clears the test hooks `p1_override` / `p2_override` and the whole variable area (hooks poked to the values BASIC leaves behind, junk poked beyond the first page of variables); `spawn_gap` and `spit_cooldown` over levels 1-99 against a model (no 8 bit wrap); the last creature dying while the other trooper is dying with no life left (no level clear, no stale death animation in the next maze, game over only after the animation) |
 | 14 | review fixes | creature speed rises over levels 1-10 and then stays; the score stops at 999999; a trooper camping in the nest delays a creature about 100 ticks, not for ever; a spit shot survives its creature slot being reused; a blood decal invalidates only the drawn slots on its four characters; `input.s` never drives PB7 and applies the ghost rows |
 | 13 | determinism | the seeded random play run twice gives the same digest of every tick's positions, scores and states, and another seed gives a different one |
+| 15 | SID menu | VIC is the default and VIC mode never writes to $9800-$9FFF; both players can step through the chips; the choice survives a game |
+| 16 | SID registers | every effect at $9800 and at $9C00: control, frequency, pulse width and envelope registers after every tick equal the scripts; the VIC voices stay off; nothing is written to the other I/O block; the SID is silent after switching back |
+| 17 | SID in play | the same 1500 tick game with VIC and with SID sound ends the same, and the worst tick is at most 1000 cycles longer (measured: no difference) |
 
 Environment variables: `SOAK_TICKS` (default 9000), `NTSC_TICKS` (3000), `SOAK_FIRE` (fire probability, 0.35), `SOAK_SEED` (input seed, default 2);
 `SOAK_DEBUG=1` prints the slots near a wrong cell and the last ticks. `test/profile_tick.py [ticks] [level] [model]`
@@ -215,12 +221,31 @@ xvic (PAL) to `build/sounds/*.wav`: shot, hit, death, level clear, game over, en
 pulse with many creatures and with one creature left. Each effect is played three times. This is VICE's VIC-I
 emulation, not a recording of a real machine.
 
+The `sid_*.wav` files are the SID effects. xvic 3.10 emulates the registers of a SID cartridge but its sound output stayed
+silent with it, so they are recorded in x64sc (6581, 985 kHz) from the same, unchanged `src/sid.s`.
+
+## SID sound
+
+The game can play its effects on a SID, or a SID replacement such as a SwinSID, connected to the expansion port.
+There is no automatic detection: a SwinSID cannot be read back, so choose the chip on the title screen.
+Without a SID, stay on VIC. Do not choose a SID address that another cartridge (serial, RAM, clock...) uses.
+
+Hardware, from published pinouts, **not tried on a real machine**:
+
+* The VIC-20 has no SID socket. An adapter on the expansion port is needed: D0-D7, A0-A4, R/W, /RES, phi 2, and as chip
+  select /I/O2 ($9800-$9BFF, menu `SID $9800`) or /I/O3 ($9C00-$9FFF, menu `SID $9C00`). VICE uses the same two addresses.
+* The port supplies only +5 V. A real 6581 also needs +12 V and an 8580 +9 V. Whether a given SwinSID runs from 5 V alone
+  depends on the board, check its documentation.
+* The port has no audio line: the SID's audio output needs its own wire to an amplifier or a mixer.
+* Clock: phi 2 of a PAL VIC-20 is 1.108 MHz, not the 0.985 MHz of a C64, so a real SID on phi 2 sounds two semitones
+  higher. A SwinSID has its own crystal; it should keep the C64 pitch. Whether it follows the faster bus is not tested.
+
 ## Not done (next steps)
 
 * Cheaper rendering so that busy NTSC ticks also fit in a frame (the main open point) - pre-shifted frame tables
   (about 6K), a faster vertical composite (`comp_fv` and `comp_h` are about half of the render), a cheaper
   footprint-change event, and a cheaper score/HUD redraw (it is part of the logic spikes).
-* The game needs the 16K expansion (the PRG ends near $5C11, so 8K does not fit); the 3K-only machine is not supported.
+* The game needs the 16K expansion (the PRG ends at $5E9D, so 8K does not fit); the 3K-only machine is not supported.
 * Art and look (review notes, not done) - figures are 16x16 inside 16x16 cells whose pixels 0-1 are the north / west
   wall lines, so a figure overlaps the wall lines by up to 2 pixels (the corridor is really 14 pixels wide; fixing it
   means redrawing 36 of the 54 frames at 14x14); the spitter and the hunter read as cute rather than infernal; the
@@ -229,8 +254,6 @@ emulation, not a recording of a real machine.
   (Done after review: the troopers start in the top corners, the lives are under the maze; creature speeds rise up to
   level 10; a trooper camping at the nest delays the next creature only for 100 ticks.)
 * A second joystick through a user-port adapter (player 2 uses the keyboard).
-* SID sound for a SID-modified VIC-20, as a separate `.prg` (`sound.s` is the swap point), with the same WAV
-  audition from VICE first.
 * Hand-tuned layouts and more art polish; blood decals are skipped where a wall piece occupies the character.
 
 ## License

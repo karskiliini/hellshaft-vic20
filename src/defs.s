@@ -102,6 +102,10 @@ zp_n1x      = $74       ; restore_vac - first column / row after the new footpri
 zp_n1y      = $75
 zp_vac      = $76       ; restore_vac - a cell was given back to the background
 
+title_dir   = $77       ; title - left / right was down last tick (sound menu)
+snd_mode    = $78       ; sound chip - 0 VIC-I (default), 1 SID at $9800, 2 SID at $9C00
+sidp        = $79       ; base address of the SID (2)
+
 ; ---- directions -----------------------------------------------------------
 DIR_UP      = 0
 DIR_DOWN    = 1
